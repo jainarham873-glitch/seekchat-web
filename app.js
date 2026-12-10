@@ -142,6 +142,18 @@
       normalized === "https://100millionseek.top/v1";
 
     if (isSeekUpstream) {
+      if (
+        location.hostname === "depseek.isroot.in" ||
+        location.hostname.endsWith(".github.io")
+      ) {
+        return await fetch("https://seekchat-web.vercel.app/api/chat", {
+          method: "POST",
+          headers,
+          body,
+          signal,
+        });
+      }
+
       try {
         const proxyRes = await fetch("/proxy/v1/chat/completions", {
           method: "POST",
