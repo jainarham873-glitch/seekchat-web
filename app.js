@@ -38,11 +38,8 @@
     promptInput: document.getElementById("promptInput"),
     sendBtn: document.getElementById("sendBtn"),
     stopBtn: document.getElementById("stopBtn"),
-    imageInput: document.getElementById("imageInput"),
+    fileInput: document.getElementById("fileInput"),
     attachmentPreview: document.getElementById("attachmentPreview"),
-    attachmentThumb: document.getElementById("attachmentThumb"),
-    attachmentName: document.getElementById("attachmentName"),
-    removeAttachmentBtn: document.getElementById("removeAttachmentBtn"),
     settingsModal: document.getElementById("settingsModal"),
     closeSettingsBtn: document.getElementById("closeSettingsBtn"),
     settingsForm: document.getElementById("settingsForm"),
@@ -60,11 +57,16 @@
     testResult: document.getElementById("testResult"),
   };
 
+  const MAX_TEXT_CHARS = 150000;
+  const PDFJS_URL = "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js";
+  const PDFJS_WORKER_URL = "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js";
+
   let settings = loadSettings();
   let chats = loadChats();
   let activeChatId = localStorage.getItem(STORAGE_KEYS.ACTIVE_CHAT) || "";
-  let pendingImage = null; // { name, dataUrl }
+  let pendingAttachments = []; // { id, kind: 'image'|'text', name, size, dataUrl?, text?, loading?, error? }
   let activeAbortController = null;
+  let pdfJsLoadPromise = null;
 
   function uid() {
     return "c_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
@@ -444,10 +446,34 @@
         bubble.appendChild(img);
       }
 
+      if (Array.isArray(msg.attachments) && msg.attachments.length) {
+        const filesWrap = document.createElement("div");
+        filesWrap.className = "msg-attachments";
+        msg.attachments.forEach((att) => {
+          if (att.kind === "image" && att.dataUrl) {
+            const img = document.createElement("img");
+            img.className = "msg-image";
+            img.src = att.dataUrl;
+            img.alt = att.name || "Uploaded image";
+            bubble.appendChild(img);
+          } else if (att.kind === "text") {
+            const chip = document.createElement("span");
+            chip.className = "msg-file-chip";
+            chip.textContent = `${att.name} (${formatBytes(att.size)})`;
+            filesWrap.appendChild(chip);
+          }
+        });
+        if (filesWrap.childNodes.length) {
+          bubble.appendChild(filesWrap);
+        }
+      }
+
       if (msg.role === "user") {
-        const textNode = document.createElement("p");
-        textNode.textContent = msg.content || "";
-        bubble.appendChild(textNode);
+        if (msg.content) {
+          const textNode = document.createElement("p");
+          textNode.textContent = msg.content;
+          bubble.appendChild(textNode);
+        }
       } else {
         const mdHost = document.createElement("div");
         renderMarkdownInto(mdHost, msg.content || "...");
@@ -475,14 +501,31 @@
     }
     chat.messages.forEach((m) => {
       if (m.role === "error") return;
-      if (m.role === "user" && m.imageUrl) {
-        apiMessages.push({
-          role: "user",
-          content: [
-            { type: "text", text: m.content || "Describe this image." },
-            { type: "image_url", image_url: { url: m.imageUrl } },
-          ],
-        });
+      if (m.role === "user") {
+        const atts = Array.isArray(m.attachments) ? m.attachments : [];
+        const textAtts = atts.filter((a) => a.kind === "text" && a.text);
+        const imageAtts = atts.filter((a) => a.kind === "image" && a.dataUrl);
+        if (m.imageUrl && !imageAtts.length) {
+          imageAtts.push({ dataUrl: m.imageUrl });
+        }
+
+        let combinedText = m.content || "";
+        if (textAtts.length) {
+          const blocks = textAtts
+            .map((a) => `[Attached file: ${a.name}]\n\`\`\`\n${a.text}\n\`\`\``)
+            .join("\n\n");
+          combinedText = combinedText ? `${combinedText}\n\n${blocks}` : blocks;
+        }
+
+        if (imageAtts.length) {
+          const parts = [{ type: "text", text: combinedText || "Describe this image." }];
+          imageAtts.forEach((img) => {
+            parts.push({ type: "image_url", image_url: { url: img.dataUrl } });
+          });
+          apiMessages.push({ role: "user", content: parts });
+        } else {
+          apiMessages.push({ role: "user", content: combinedText });
+        }
       } else {
         apiMessages.push({ role: m.role, content: m.content });
       }
@@ -498,7 +541,9 @@
 
   async function sendPrompt(text) {
     const trimmed = (text || "").trim();
-    if (!trimmed && !pendingImage) return;
+    if (pendingAttachments.some((a) => a.loading)) return;
+    const validAttachments = pendingAttachments.filter((a) => !a.error);
+    if (!trimmed && !validAttachments.length) return;
 
     if (!settings.apiKey || !settings.apiKey.trim()) {
       openSettings();
@@ -507,17 +552,24 @@
     }
 
     const chat = getActiveChat();
-    if (chat.messages.length === 0 && trimmed) {
-      chat.title = trimmed.slice(0, 42) + (trimmed.length > 42 ? "..." : "");
+    if (chat.messages.length === 0) {
+      const titleSeed = trimmed || validAttachments[0]?.name || "New Chat";
+      chat.title = titleSeed.slice(0, 42) + (titleSeed.length > 42 ? "..." : "");
     }
 
     chat.messages.push({
       role: "user",
       content: trimmed,
-      imageUrl: pendingImage ? pendingImage.dataUrl : null,
+      attachments: validAttachments.map((a) => ({
+        kind: a.kind,
+        name: a.name,
+        size: a.size,
+        dataUrl: a.dataUrl,
+        text: a.text,
+      })),
     });
 
-    clearPendingImage();
+    clearPendingAttachments();
     els.promptInput.value = "";
     autoResizeTextarea();
 
@@ -639,10 +691,166 @@
     els.testResult.classList.remove("hidden");
   }
 
-  function clearPendingImage() {
-    pendingImage = null;
-    els.imageInput.value = "";
-    els.attachmentPreview.classList.add("hidden");
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes < 1024) return `${bytes || 0} B`;
+    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function loadPdfJs() {
+    if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+    if (pdfJsLoadPromise) return pdfJsLoadPromise;
+    pdfJsLoadPromise = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = PDFJS_URL;
+      script.onload = () => {
+        if (!window.pdfjsLib) {
+          reject(new Error("PDF parser failed to initialize."));
+          return;
+        }
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_URL;
+        resolve(window.pdfjsLib);
+      };
+      script.onerror = () => reject(new Error("Could not load PDF parser."));
+      document.head.appendChild(script);
+    });
+    return pdfJsLoadPromise;
+  }
+
+  async function extractPdfText(file) {
+    const pdfjsLib = await loadPdfJs();
+    const buffer = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
+    const chunks = [];
+    let totalLen = 0;
+    let truncated = false;
+
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const page = await pdf.getPage(i);
+      const content = await page.getTextContent();
+      const pageText = content.items.map((item) => item.str).join(" ").trim();
+      if (pageText) {
+        const block = `--- Page ${i} ---\n${pageText}`;
+        if (totalLen + block.length > MAX_TEXT_CHARS) {
+          chunks.push(block.slice(0, MAX_TEXT_CHARS - totalLen) + "\n[...truncated]");
+          truncated = true;
+          break;
+        }
+        chunks.push(block);
+        totalLen += block.length;
+      }
+    }
+
+    const combined = chunks.join("\n\n").trim();
+    if (!combined) {
+      throw new Error("No extractable text found in PDF.");
+    }
+    return truncated ? combined : combined;
+  }
+
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(new Error("Failed to read image."));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function renderAttachmentPreview() {
+    els.attachmentPreview.innerHTML = "";
+    if (!pendingAttachments.length) {
+      els.attachmentPreview.classList.add("hidden");
+      return;
+    }
+    els.attachmentPreview.classList.remove("hidden");
+
+    pendingAttachments.forEach((att) => {
+      const chip = document.createElement("div");
+      chip.className = "attachment-chip";
+
+      if (att.kind === "image" && att.dataUrl) {
+        const img = document.createElement("img");
+        img.src = att.dataUrl;
+        img.alt = att.name;
+        chip.appendChild(img);
+      }
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "attachment-chip-name";
+      nameEl.textContent = att.name;
+      chip.appendChild(nameEl);
+
+      const metaEl = document.createElement("span");
+      metaEl.className = "attachment-chip-meta";
+      if (att.loading) {
+        metaEl.textContent = "Reading...";
+      } else if (att.error) {
+        metaEl.textContent = att.error;
+      } else {
+        metaEl.textContent = formatBytes(att.size);
+      }
+      chip.appendChild(metaEl);
+
+      const rmBtn = document.createElement("button");
+      rmBtn.className = "icon-btn btn-xs";
+      rmBtn.type = "button";
+      rmBtn.title = "Remove attachment";
+      rmBtn.textContent = "✕";
+      rmBtn.addEventListener("click", () => {
+        pendingAttachments = pendingAttachments.filter((item) => item.id !== att.id);
+        renderAttachmentPreview();
+      });
+      chip.appendChild(rmBtn);
+
+      els.attachmentPreview.appendChild(chip);
+    });
+  }
+
+  async function handleFilesSelected(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+
+    for (const file of files) {
+      const id = uid();
+      const entry = {
+        id,
+        kind: file.type.startsWith("image/") ? "image" : "text",
+        name: file.name,
+        size: file.size,
+        loading: true,
+      };
+      pendingAttachments.push(entry);
+      renderAttachmentPreview();
+
+      try {
+        if (entry.kind === "image") {
+          entry.dataUrl = await readFileAsDataUrl(file);
+        } else if (file.type === "application/pdf" || /\.pdf$/i.test(file.name)) {
+          entry.text = await extractPdfText(file);
+        } else {
+          let txt = await file.text();
+          if (txt.includes("\u0000")) {
+            throw new Error("Binary file not supported.");
+          }
+          if (txt.length > MAX_TEXT_CHARS) {
+            txt = txt.slice(0, MAX_TEXT_CHARS) + "\n[...truncated]";
+          }
+          entry.text = txt;
+        }
+      } catch (err) {
+        entry.error = err.message || "Failed to read file.";
+      } finally {
+        entry.loading = false;
+        renderAttachmentPreview();
+      }
+    }
+  }
+
+  function clearPendingAttachments() {
+    pendingAttachments = [];
+    els.fileInput.value = "";
+    renderAttachmentPreview();
   }
 
   function autoResizeTextarea() {
@@ -709,20 +917,21 @@
     }
   });
 
-  els.imageInput.addEventListener("change", () => {
-    const file = els.imageInput.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      pendingImage = { name: file.name, dataUrl: String(reader.result) };
-      els.attachmentThumb.src = pendingImage.dataUrl;
-      els.attachmentName.textContent = file.name;
-      els.attachmentPreview.classList.remove("hidden");
-    };
-    reader.readAsDataURL(file);
+  els.fileInput.addEventListener("change", () => {
+    handleFilesSelected(els.fileInput.files);
+    els.fileInput.value = "";
   });
 
-  els.removeAttachmentBtn.addEventListener("click", clearPendingImage);
+  els.chatForm.addEventListener("dragover", (e) => {
+    e.preventDefault();
+  });
+
+  els.chatForm.addEventListener("drop", (e) => {
+    e.preventDefault();
+    if (e.dataTransfer?.files?.length) {
+      handleFilesSelected(e.dataTransfer.files);
+    }
+  });
 
   els.openSettingsBtn.addEventListener("click", openSettings);
   els.bannerSettingsBtn.addEventListener("click", openSettings);

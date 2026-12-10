@@ -370,20 +370,63 @@ body {
   max-width: 780px;
   margin: 0 auto 8px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  padding: 6px 10px;
-  border-radius: 9px;
-  background: var(--bg-elev);
-  border: 1px solid var(--border);
+  gap: 8px;
   font-size: 12px;
 }
 
-.attachment-preview img {
-  width: 32px;
-  height: 32px;
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  max-width: 100%;
+}
+
+.attachment-chip img {
+  width: 28px;
+  height: 28px;
   object-fit: cover;
+  border-radius: 5px;
+}
+
+.attachment-chip-name {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attachment-chip-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.msg-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.msg-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
   border-radius: 6px;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  font-size: 12px;
+}
+
+html[data-theme="light"] .message-row.user .msg-file-chip {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.25);
 }
 
 .composer-form {

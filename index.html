@@ -62,16 +62,18 @@
       </section>
 
       <footer class="composer-wrap">
-        <div id="attachmentPreview" class="attachment-preview hidden">
-          <img id="attachmentThumb" alt="Attached image preview" />
-          <span id="attachmentName">image.png</span>
-          <button id="removeAttachmentBtn" class="icon-btn btn-xs" type="button" title="Remove image" aria-label="Remove image">✕</button>
-        </div>
+        <div id="attachmentPreview" class="attachment-preview hidden"></div>
 
         <form id="chatForm" class="composer-form">
-          <label class="icon-btn attach-btn" title="Attach image" aria-label="Attach image">
+          <label class="icon-btn attach-btn" title="Attach image, PDF, or text/code file" aria-label="Attach file">
             +
-            <input id="imageInput" type="file" accept="image/*" hidden />
+            <input
+              id="fileInput"
+              type="file"
+              multiple
+              accept="image/*,.pdf,.txt,.md,.csv,.json,.xml,.html,.htm,.css,.js,.mjs,.ts,.tsx,.jsx,.py,.java,.c,.cpp,.h,.cs,.go,.rs,.rb,.php,.sql,.sh,.ps1,.bat,.yaml,.yml,.toml,.ini,.log"
+              hidden
+            />
           </label>
 
           <textarea
