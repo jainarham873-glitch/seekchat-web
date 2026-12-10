@@ -129,31 +129,35 @@
     return (url || DEFAULT_SETTINGS.baseUrl).trim().replace(/\/+$/, "");
   }
 
-  function isLocalHost() {
-    return location.hostname === "127.0.0.1" || location.hostname === "localhost";
-  }
-
   async function postChatCompletion(baseUrl, apiKey, payload, signal) {
-    const directUrl = normalizeBaseUrl(baseUrl) + "/chat/completions";
+    const normalized = normalizeBaseUrl(baseUrl);
+    const directUrl = normalized + "/chat/completions";
     const headers = {
       "Content-Type": "application/json",
       Authorization: "Bearer " + apiKey.trim(),
     };
     const body = JSON.stringify(payload);
+    const isSeekUpstream =
+      normalized === DEFAULT_SETTINGS.baseUrl ||
+      normalized === "https://100millionseek.top/v1";
 
-    try {
-      return await fetch(directUrl, { method: "POST", headers, body, signal });
-    } catch (err) {
-      const normalized = normalizeBaseUrl(baseUrl);
-      if (
-        err instanceof TypeError &&
-        isLocalHost() &&
-        (normalized === DEFAULT_SETTINGS.baseUrl || normalized === "https://100millionseek.top/v1")
-      ) {
-        return await fetch("/proxy/v1/chat/completions", { method: "POST", headers, body, signal });
+    if (isSeekUpstream) {
+      try {
+        const proxyRes = await fetch("/proxy/v1/chat/completions", {
+          method: "POST",
+          headers,
+          body,
+          signal,
+        });
+        if (proxyRes.status !== 404 && proxyRes.status !== 405) {
+          return proxyRes;
+        }
+      } catch (err) {
+        if (err && err.name === "AbortError") throw err;
       }
-      throw err;
     }
+
+    return await fetch(directUrl, { method: "POST", headers, body, signal });
   }
 
   function applyTheme(theme) {

@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    {
+      "source": "/proxy/v1/chat/completions",
+      "destination": "/api/chat"
+    }
+  ]
+}
