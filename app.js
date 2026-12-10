@@ -475,8 +475,21 @@
           bubble.appendChild(textNode);
         }
       } else {
+        if (msg.reasoning) {
+          const details = document.createElement("details");
+          details.className = "thinking-block";
+          if (!msg.content) details.open = true;
+          const summary = document.createElement("summary");
+          summary.textContent = msg.content ? "Reasoning" : "Thinking...";
+          const body = document.createElement("div");
+          body.className = "thinking-content";
+          body.textContent = msg.reasoning;
+          details.appendChild(summary);
+          details.appendChild(body);
+          bubble.appendChild(details);
+        }
         const mdHost = document.createElement("div");
-        renderMarkdownInto(mdHost, msg.content || "...");
+        renderMarkdownInto(mdHost, msg.content || (msg.reasoning ? "" : "..."));
         bubble.appendChild(mdHost);
       }
 
@@ -573,7 +586,7 @@
     els.promptInput.value = "";
     autoResizeTextarea();
 
-    const assistantMsg = { role: "assistant", content: "" };
+    const assistantMsg = { role: "assistant", content: "", reasoning: "" };
     chat.messages.push(assistantMsg);
     saveChats();
     renderAll();
@@ -586,6 +599,39 @@
       messages: buildApiMessages(chat).slice(0, -1), // exclude empty placeholder
       temperature: Number(settings.temperature ?? 0.7),
       stream: Boolean(settings.stream),
+    };
+
+    const handleSseLine = (rawLine) => {
+      const line = rawLine.trim();
+      if (!line.startsWith("data:")) return false;
+      const data = line.slice(5).trim();
+      if (data === "[DONE]") return true;
+      try {
+        const json = JSON.parse(data);
+        if (json.error) {
+          throw new Error(json.error.message || JSON.stringify(json.error));
+        }
+        const choice = json.choices?.[0];
+        const deltaReasoning = choice?.delta?.reasoning_content;
+        const deltaContent = choice?.delta?.content;
+        let updated = false;
+        if (typeof deltaReasoning === "string" && deltaReasoning.length) {
+          assistantMsg.reasoning += deltaReasoning;
+          updated = true;
+        }
+        if (typeof deltaContent === "string" && deltaContent.length) {
+          assistantMsg.content += deltaContent;
+          updated = true;
+        }
+        if (updated) renderMessages();
+      } catch (parseErr) {
+        if (parseErr instanceof SyntaxError) {
+          // ignore partial SSE JSON
+        } else {
+          throw parseErr;
+        }
+      }
+      return false;
     };
 
     try {
@@ -606,8 +652,9 @@
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
+        let finished = false;
 
-        while (true) {
+        while (!finished) {
           const { done, value } = await reader.read();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
@@ -615,34 +662,45 @@
           buffer = lines.pop() || "";
 
           for (const rawLine of lines) {
-            const line = rawLine.trim();
-            if (!line.startsWith("data:")) continue;
-            const data = line.slice(5).trim();
-            if (data === "[DONE]") break;
-            try {
-              const json = JSON.parse(data);
-              const delta = json.choices?.[0]?.delta?.content;
-              if (typeof delta === "string") {
-                assistantMsg.content += delta;
-                renderMessages();
-              }
-            } catch {
-              // ignore partial SSE JSON
+            if (handleSseLine(rawLine)) {
+              finished = true;
+              break;
             }
           }
         }
+
+        if (!finished && buffer.trim()) {
+          handleSseLine(buffer);
+        }
       } else {
-        const json = await res.json();
-        const reply = json.choices?.[0]?.message?.content;
-        assistantMsg.content = reply || "(Empty response)";
+        const rawText = await res.text();
+        if (rawText.trimStart().startsWith("data:")) {
+          for (const rawLine of rawText.split("\n")) {
+            if (handleSseLine(rawLine)) break;
+          }
+        } else {
+          const json = JSON.parse(rawText);
+          if (json.error) {
+            throw new Error(json.error.message || JSON.stringify(json.error));
+          }
+          const msgObj = json.choices?.[0]?.message;
+          if (typeof msgObj?.reasoning_content === "string") {
+            assistantMsg.reasoning = msgObj.reasoning_content;
+          }
+          assistantMsg.content = msgObj?.content || "";
+        }
       }
 
-      if (!assistantMsg.content) {
+      if (!assistantMsg.content && !assistantMsg.reasoning) {
         assistantMsg.content = "(No response content returned.)";
+      } else if (!assistantMsg.content && assistantMsg.reasoning) {
+        assistantMsg.content = "(Model stopped after reasoning without a final answer.)";
       }
     } catch (err) {
       if (err.name === "AbortError") {
-        assistantMsg.content = assistantMsg.content || "(Generation stopped.)";
+        if (!assistantMsg.content && !assistantMsg.reasoning) {
+          assistantMsg.content = "(Generation stopped.)";
+        }
       } else {
         chat.messages.pop();
         const isFetchErr = err instanceof TypeError;

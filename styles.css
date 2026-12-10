@@ -298,6 +298,30 @@ body {
   margin: 0 0 10px;
 }
 
+.thinking-block {
+  margin-bottom: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.thinking-block summary {
+  cursor: pointer;
+  padding: 6px 10px;
+  font-weight: 600;
+  user-select: none;
+}
+
+.thinking-content {
+  padding: 0 10px 10px;
+  white-space: pre-wrap;
+  border-top: 1px solid var(--border);
+  margin-top: 2px;
+  padding-top: 8px;
+}
+
 .message-bubble p:last-child {
   margin-bottom: 0;
 }
