@@ -138,16 +138,25 @@
       "Content-Type": "application/json",
       Authorization: "Bearer " + apiKey.trim(),
     };
-    const body = JSON.stringify(payload);
     const isSeekUpstream =
-      normalized === DEFAULT_SETTINGS.baseUrl ||
-      normalized === "https://100millionseek.top/v1";
+      normalized.includes("100milionseek.top") ||
+      normalized.includes("100millionseek.top");
+    const effectivePayload =
+      isSeekUpstream && payload && typeof payload === "object"
+        ? { ...payload, tool_choice: "none" }
+        : payload;
+    const body = JSON.stringify(effectivePayload);
 
     if (isSeekUpstream) {
-      if (
-        location.hostname === "depseek.isroot.in" ||
-        location.hostname.endsWith(".github.io")
-      ) {
+      const host = (location.hostname || "").toLowerCase();
+      const isLocalOrVercel =
+        host === "localhost" ||
+        host === "127.0.0.1" ||
+        host === "::1" ||
+        host === "[::1]" ||
+        host.endsWith(".vercel.app");
+
+      if (!isLocalOrVercel) {
         return await fetch("https://seekchat-web.vercel.app/api/chat", {
           method: "POST",
           headers,
@@ -1038,7 +1047,7 @@
         model,
         messages: [{ role: "user", content: "Reply with OK." }],
         max_tokens: 8,
-        stream: false,
+        stream: true,
       });
       const ms = Math.round(performance.now() - t0);
       if (!res.ok) {
