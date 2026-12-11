@@ -83,7 +83,11 @@
   }
 
   function saveSettings() {
-    localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings));
+    try {
+      localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings));
+    } catch (err) {
+      console.warn("Could not save settings to localStorage:", err);
+    }
   }
 
   function loadChats() {
@@ -97,7 +101,34 @@
   }
 
   function saveChats() {
-    localStorage.setItem(STORAGE_KEYS.CHATS, JSON.stringify(chats));
+    try {
+      localStorage.setItem(STORAGE_KEYS.CHATS, JSON.stringify(chats));
+    } catch (err) {
+      if (err && (err.name === "QuotaExceededError" || err.code === 22)) {
+        try {
+          chats.forEach((c) => {
+            if (!Array.isArray(c.messages)) return;
+            const cutoff = Math.max(0, c.messages.length - 4);
+            for (let i = 0; i < cutoff; i++) {
+              const m = c.messages[i];
+              if (m.imageUrl) delete m.imageUrl;
+              if (Array.isArray(m.attachments)) {
+                m.attachments = m.attachments.map((a) => ({
+                  kind: a.kind,
+                  name: a.name,
+                  size: a.size,
+                }));
+              }
+            }
+          });
+          localStorage.setItem(STORAGE_KEYS.CHATS, JSON.stringify(chats));
+        } catch (err2) {
+          console.warn("Could not save chats to localStorage:", err2);
+        }
+      } else {
+        console.warn("Could not save chats to localStorage:", err);
+      }
+    }
   }
 
   function ensureActiveChat() {
@@ -128,7 +159,38 @@
   }
 
   function normalizeBaseUrl(url) {
-    return (url || DEFAULT_SETTINGS.baseUrl).trim().replace(/\/+$/, "");
+    return (url || DEFAULT_SETTINGS.baseUrl)
+      .trim()
+      .replace(/\/+$/, "")
+      .replace(/\/chat\/completions$/i, "");
+  }
+
+  function isLocalHost() {
+    const host = (location.hostname || "").toLowerCase();
+    return (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host === "[::1]"
+    );
+  }
+
+  function isSeekUpstreamUrl(baseUrl) {
+    const normalized = normalizeBaseUrl(baseUrl).toLowerCase();
+    return (
+      normalized.includes("100milionseek.top") ||
+      normalized.includes("100millionseek.top")
+    );
+  }
+
+  async function fetchWithSingleRetry(url, init) {
+    try {
+      return await fetch(url, init);
+    } catch (err) {
+      if (err && err.name === "AbortError") throw err;
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      return await fetch(url, init);
+    }
   }
 
   async function postChatCompletion(baseUrl, apiKey, payload, signal) {
@@ -138,26 +200,33 @@
       "Content-Type": "application/json",
       Authorization: "Bearer " + apiKey.trim(),
     };
-    const isSeekUpstream =
-      normalized.includes("100milionseek.top") ||
-      normalized.includes("100millionseek.top");
+    const isSeekUpstream = isSeekUpstreamUrl(normalized);
+    const useKeepaliveStream = isSeekUpstream && !isLocalHost();
     const effectivePayload =
-      isSeekUpstream && payload && typeof payload === "object"
-        ? { ...payload, tool_choice: "none" }
+      payload && typeof payload === "object"
+        ? {
+            ...payload,
+            ...(isSeekUpstream ? { tool_choice: "none" } : {}),
+            ...(useKeepaliveStream ? { stream: true } : {}),
+          }
         : payload;
     const body = JSON.stringify(effectivePayload);
 
     if (isSeekUpstream) {
       const host = (location.hostname || "").toLowerCase();
-      const isLocalOrVercel =
-        host === "localhost" ||
-        host === "127.0.0.1" ||
-        host === "::1" ||
-        host === "[::1]" ||
-        host.endsWith(".vercel.app");
+      const isLocalOrVercel = isLocalHost() || host.endsWith(".vercel.app");
 
       if (!isLocalOrVercel) {
-        return await fetch("https://seekchat-web.vercel.app/api/chat", {
+        return await fetchWithSingleRetry("https://seekchat-web.vercel.app/api/chat", {
+          method: "POST",
+          headers,
+          body,
+          signal,
+        });
+      }
+
+      if (host.endsWith(".vercel.app")) {
+        return await fetchWithSingleRetry("/api/chat", {
           method: "POST",
           headers,
           body,
@@ -166,7 +235,7 @@
       }
 
       try {
-        const proxyRes = await fetch("/proxy/v1/chat/completions", {
+        const proxyRes = await fetchWithSingleRetry("/proxy/v1/chat/completions", {
           method: "POST",
           headers,
           body,
@@ -180,7 +249,7 @@
       }
     }
 
-    return await fetch(directUrl, { method: "POST", headers, body, signal });
+    return await fetchWithSingleRetry(directUrl, { method: "POST", headers, body, signal });
   }
 
   function applyTheme(theme) {
@@ -498,7 +567,8 @@
           bubble.appendChild(details);
         }
         const mdHost = document.createElement("div");
-        renderMarkdownInto(mdHost, msg.content || (msg.reasoning ? "" : "..."));
+        const fallbackText = msg.reasoning ? "" : msg.pendingLabel || "...";
+        renderMarkdownInto(mdHost, msg.content || fallbackText);
         bubble.appendChild(mdHost);
       }
 
@@ -595,13 +665,30 @@
     els.promptInput.value = "";
     autoResizeTextarea();
 
-    const assistantMsg = { role: "assistant", content: "", reasoning: "" };
+    const assistantMsg = {
+      role: "assistant",
+      content: "",
+      reasoning: "",
+      pendingLabel: "Waiting for server... (0s)",
+    };
     chat.messages.push(assistantMsg);
     saveChats();
     renderAll();
 
     setBusy(true);
     activeAbortController = new AbortController();
+
+    const startedAt = Date.now();
+    let firstTokenReceived = false;
+    const waitTimer = setInterval(() => {
+      if (firstTokenReceived) {
+        clearInterval(waitTimer);
+        return;
+      }
+      const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+      assistantMsg.pendingLabel = `Waiting for server... (${elapsedSec}s)`;
+      renderMessages();
+    }, 1000);
 
     const payload = {
       model: (settings.model || DEFAULT_SETTINGS.model).trim(),
@@ -610,7 +697,7 @@
       stream: Boolean(settings.stream),
     };
 
-    const handleSseLine = (rawLine) => {
+    const handleSseLine = (rawLine, deferRender = false) => {
       const line = rawLine.trim();
       if (!line.startsWith("data:")) return false;
       const data = line.slice(5).trim();
@@ -632,7 +719,12 @@
           assistantMsg.content += deltaContent;
           updated = true;
         }
-        if (updated) renderMessages();
+        if (updated) {
+          firstTokenReceived = true;
+          clearInterval(waitTimer);
+          delete assistantMsg.pendingLabel;
+          if (!deferRender) renderMessages();
+        }
       } catch (parseErr) {
         if (parseErr instanceof SyntaxError) {
           // ignore partial SSE JSON
@@ -657,7 +749,7 @@
       }
 
       const contentType = res.headers.get("content-type") || "";
-      if (payload.stream && contentType.includes("text/event-stream") && res.body) {
+      if (contentType.includes("text/event-stream") && res.body) {
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
@@ -671,7 +763,7 @@
           buffer = lines.pop() || "";
 
           for (const rawLine of lines) {
-            if (handleSseLine(rawLine)) {
+            if (handleSseLine(rawLine, !payload.stream)) {
               finished = true;
               break;
             }
@@ -679,13 +771,13 @@
         }
 
         if (!finished && buffer.trim()) {
-          handleSseLine(buffer);
+          handleSseLine(buffer, !payload.stream);
         }
       } else {
         const rawText = await res.text();
-        if (rawText.trimStart().startsWith("data:")) {
+        if (rawText.trimStart().startsWith("data:") || rawText.trimStart().startsWith(":")) {
           for (const rawLine of rawText.split("\n")) {
-            if (handleSseLine(rawLine)) break;
+            if (handleSseLine(rawLine, !payload.stream)) break;
           }
         } else {
           const json = JSON.parse(rawText);
@@ -700,6 +792,10 @@
         }
       }
 
+      firstTokenReceived = true;
+      clearInterval(waitTimer);
+      delete assistantMsg.pendingLabel;
+
       if (!assistantMsg.content && !assistantMsg.reasoning) {
         assistantMsg.content = "(No response content returned.)";
       } else if (!assistantMsg.content && assistantMsg.reasoning) {
@@ -711,14 +807,24 @@
           assistantMsg.content = "(Generation stopped.)";
         }
       } else {
-        chat.messages.pop();
         const isFetchErr = err instanceof TypeError;
-        const hint = isFetchErr
-          ? "Network or CORS error: the API server may have blocked direct browser requests from this domain, or the Base URL is unreachable."
-          : err.message;
-        chat.messages.push({ role: "error", content: hint });
+        const detail = err?.message || String(err || "Unknown error");
+        if (assistantMsg.content || assistantMsg.reasoning) {
+          assistantMsg.content =
+            (assistantMsg.content ? assistantMsg.content + "\n\n" : "") +
+            `[Stream interrupted: ${detail}]`;
+        } else {
+          chat.messages.pop();
+          const hint = isFetchErr
+            ? `Connection failed (${detail}). Please check your internet connection or Base URL in Settings.`
+            : detail;
+          chat.messages.push({ role: "error", content: hint });
+        }
       }
     } finally {
+      firstTokenReceived = true;
+      clearInterval(waitTimer);
+      delete assistantMsg.pendingLabel;
       activeAbortController = null;
       setBusy(false);
       saveChats();
@@ -1053,6 +1159,26 @@
       if (!res.ok) {
         const txt = await res.text();
         showTestMessage(`Failed (${res.status}) in ${ms}ms: ${txt.slice(0, 140)}`, false);
+        return;
+      }
+      const raw = await res.text();
+      if (raw.includes('"error"')) {
+        let errMsg = raw.slice(0, 180);
+        for (const line of raw.split("\n")) {
+          const trimmed = line.trim();
+          const jsonPart = trimmed.startsWith("data:") ? trimmed.slice(5).trim() : trimmed;
+          if (!jsonPart || jsonPart === "[DONE]") continue;
+          try {
+            const parsed = JSON.parse(jsonPart);
+            if (parsed?.error?.message) {
+              errMsg = parsed.error.message;
+              break;
+            }
+          } catch {
+            // ignore non-JSON lines
+          }
+        }
+        showTestMessage(`Failed in ${ms}ms: ${errMsg.slice(0, 180)}`, false);
         return;
       }
       showTestMessage(`Connected successfully in ${ms}ms!`, true);
