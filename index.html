@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SeekChat</title>
   <meta name="description" content="Minimal BYOK AI chat workspace." />
-  <link rel="stylesheet" href="styles.css?v=20261211" />
+  <link rel="stylesheet" href="styles.css?v=20261214" />
 </head>
 <body>
   <div class="app-shell">
@@ -22,6 +22,14 @@
       <button id="newChatBtn" class="btn btn-primary new-chat-btn" type="button">
         + New Chat
       </button>
+
+      <input
+        id="chatSearchInput"
+        class="chat-search"
+        type="search"
+        placeholder="Search chats (Ctrl+K)"
+        aria-label="Search chats"
+      />
 
       <nav id="chatList" class="chat-list" aria-label="Chat history"></nav>
 
@@ -45,7 +53,13 @@
         </div>
 
         <div class="topbar-actions">
-          <button id="exportChatBtn" class="btn btn-ghost btn-sm" type="button" title="Export current chat as JSON">Export</button>
+          <div class="export-menu-wrap">
+            <button id="exportChatBtn" class="btn btn-ghost btn-sm" type="button" aria-haspopup="true" aria-expanded="false">Export</button>
+            <div id="exportMenu" class="export-menu hidden" role="menu">
+              <button id="exportMdBtn" class="export-menu-item" type="button" role="menuitem">Markdown (.md)</button>
+              <button id="exportJsonBtn" class="export-menu-item" type="button" role="menuitem">JSON (.json)</button>
+            </div>
+          </div>
           <button id="clearChatBtn" class="btn btn-ghost btn-sm" type="button" title="Clear messages in this chat">Clear</button>
         </div>
       </header>
@@ -115,13 +129,37 @@
 
         <label class="field">
           <span>Model</span>
-          <input id="modelInput" type="text" required placeholder="deepseek-v4.1-flash-free" />
+          <div class="input-group">
+            <input id="modelInput" type="text" list="modelSuggestions" required placeholder="deepseek-v4.1-flash-free" />
+            <button id="fetchModelsBtn" class="btn btn-secondary btn-sm" type="button" title="Fetch available models">Fetch</button>
+          </div>
+          <datalist id="modelSuggestions">
+            <option value="deepseek-v4.1-flash-free"></option>
+            <option value="jev-1.13-free"></option>
+          </datalist>
         </label>
 
         <label class="field">
           <span>System Prompt (optional)</span>
           <textarea id="systemPromptInput" rows="2" placeholder="Optional instructions..."></textarea>
         </label>
+
+        <div class="field-grid">
+          <label class="field">
+            <span>Max Tokens (optional)</span>
+            <input id="maxTokensInput" type="number" min="64" max="65536" step="64" placeholder="Auto" />
+          </label>
+
+          <label class="field">
+            <span>Context History</span>
+            <select id="historyLimitInput">
+              <option value="0">All messages</option>
+              <option value="6">Last 6 messages</option>
+              <option value="12">Last 12 messages</option>
+              <option value="24">Last 24 messages</option>
+            </select>
+          </label>
+        </div>
 
         <div class="field-row">
           <label class="field">
@@ -151,6 +189,21 @@
     </div>
   </div>
 
-  <script src="app.js?v=20261211"></script>
+  <!-- Live HTML/SVG Preview Modal -->
+  <div id="previewModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="previewModalTitle">
+    <div class="modal-card preview-modal-card">
+      <div class="modal-header">
+        <h2 id="previewModalTitle">Live Preview</h2>
+        <div class="preview-header-actions">
+          <button id="previewOpenTabBtn" class="btn btn-secondary btn-sm" type="button">Open Tab</button>
+          <button id="previewDownloadBtn" class="btn btn-secondary btn-sm" type="button">Download</button>
+          <button id="closePreviewBtn" class="icon-btn" type="button" aria-label="Close preview">✕</button>
+        </div>
+      </div>
+      <iframe id="previewFrame" class="preview-frame" sandbox="allow-scripts" title="Code preview"></iframe>
+    </div>
+  </div>
+
+  <script src="app.js?v=20261214"></script>
 </body>
 </html>
