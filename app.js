@@ -13,6 +13,8 @@
     baseUrl: "https://100milionseek.top/v1",
     model: "deepseek-v4.1-flash-free",
     systemPrompt: "",
+    maxTokens: "",
+    historyLimit: 0,
     temperature: 0.7,
     stream: true,
   };
@@ -23,12 +25,16 @@
     openSidebarBtn: document.getElementById("openSidebarBtn"),
     closeSidebarBtn: document.getElementById("closeSidebarBtn"),
     newChatBtn: document.getElementById("newChatBtn"),
+    chatSearchInput: document.getElementById("chatSearchInput"),
     chatList: document.getElementById("chatList"),
     openSettingsBtn: document.getElementById("openSettingsBtn"),
     bannerSettingsBtn: document.getElementById("bannerSettingsBtn"),
     themeToggleBtn: document.getElementById("themeToggleBtn"),
     chatTitle: document.getElementById("chatTitle"),
     exportChatBtn: document.getElementById("exportChatBtn"),
+    exportMenu: document.getElementById("exportMenu"),
+    exportMdBtn: document.getElementById("exportMdBtn"),
+    exportJsonBtn: document.getElementById("exportJsonBtn"),
     clearChatBtn: document.getElementById("clearChatBtn"),
     messagesContainer: document.getElementById("messagesContainer"),
     emptyState: document.getElementById("emptyState"),
@@ -47,7 +53,11 @@
     toggleKeyVisBtn: document.getElementById("toggleKeyVisBtn"),
     baseUrlInput: document.getElementById("baseUrlInput"),
     modelInput: document.getElementById("modelInput"),
+    fetchModelsBtn: document.getElementById("fetchModelsBtn"),
+    modelSuggestions: document.getElementById("modelSuggestions"),
     systemPromptInput: document.getElementById("systemPromptInput"),
+    maxTokensInput: document.getElementById("maxTokensInput"),
+    historyLimitInput: document.getElementById("historyLimitInput"),
     temperatureInput: document.getElementById("temperatureInput"),
     tempValueLabel: document.getElementById("tempValueLabel"),
     streamToggle: document.getElementById("streamToggle"),
@@ -55,6 +65,12 @@
     resetSettingsBtn: document.getElementById("resetSettingsBtn"),
     wipeDataBtn: document.getElementById("wipeDataBtn"),
     testResult: document.getElementById("testResult"),
+    previewModal: document.getElementById("previewModal"),
+    previewModalTitle: document.getElementById("previewModalTitle"),
+    previewFrame: document.getElementById("previewFrame"),
+    previewOpenTabBtn: document.getElementById("previewOpenTabBtn"),
+    previewDownloadBtn: document.getElementById("previewDownloadBtn"),
+    closePreviewBtn: document.getElementById("closePreviewBtn"),
   };
 
   const MAX_TEXT_CHARS = 150000;
@@ -64,9 +80,12 @@
   let settings = loadSettings();
   let chats = loadChats();
   let activeChatId = localStorage.getItem(STORAGE_KEYS.ACTIVE_CHAT) || "";
-  let pendingAttachments = []; // { id, kind: 'image'|'text', name, size, dataUrl?, text?, loading?, error? }
+  let searchQuery = "";
+  let editingMessageIndex = -1;
+  let pendingAttachments = [];
   let activeAbortController = null;
   let pdfJsLoadPromise = null;
+  let previewState = { html: "", filename: "preview.html" };
 
   function uid() {
     return "c_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
@@ -85,8 +104,8 @@
   function saveSettings() {
     try {
       localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings));
-    } catch (err) {
-      console.warn("Could not save settings to localStorage:", err);
+    } catch {
+      // ignore storage quota errors
     }
   }
 
@@ -103,31 +122,39 @@
   function saveChats() {
     try {
       localStorage.setItem(STORAGE_KEYS.CHATS, JSON.stringify(chats));
-    } catch (err) {
-      if (err && (err.name === "QuotaExceededError" || err.code === 22)) {
-        try {
-          chats.forEach((c) => {
-            if (!Array.isArray(c.messages)) return;
-            const cutoff = Math.max(0, c.messages.length - 4);
-            for (let i = 0; i < cutoff; i++) {
-              const m = c.messages[i];
-              if (m.imageUrl) delete m.imageUrl;
-              if (Array.isArray(m.attachments)) {
-                m.attachments = m.attachments.map((a) => ({
-                  kind: a.kind,
-                  name: a.name,
-                  size: a.size,
-                }));
-              }
-            }
-          });
-          localStorage.setItem(STORAGE_KEYS.CHATS, JSON.stringify(chats));
-        } catch (err2) {
-          console.warn("Could not save chats to localStorage:", err2);
-        }
-      } else {
-        console.warn("Could not save chats to localStorage:", err);
-      }
+      return;
+    } catch {
+      // compact old heavy attachments if over quota
+    }
+    try {
+      const compact = chats.map((c, cIdx) => ({
+        ...c,
+        messages: (c.messages || []).map((m, mIdx, arr) => {
+          const isRecent = cIdx === 0 && mIdx >= arr.length - 4;
+          if (isRecent || !Array.isArray(m.attachments)) return m;
+          return {
+            ...m,
+            imageUrl: null,
+            attachments: m.attachments.map((a) => ({
+              kind: a.kind,
+              name: a.name,
+              size: a.size,
+            })),
+          };
+        }),
+      }));
+      localStorage.setItem(STORAGE_KEYS.CHATS, JSON.stringify(compact));
+    } catch {
+      // ignore if still over quota
+    }
+  }
+
+  function safeSetActiveChat(id) {
+    activeChatId = id;
+    try {
+      localStorage.setItem(STORAGE_KEYS.ACTIVE_CHAT, id);
+    } catch {
+      // ignore
     }
   }
 
@@ -135,12 +162,10 @@
     if (!chats.length) {
       const first = createChatObj();
       chats.unshift(first);
-      activeChatId = first.id;
+      safeSetActiveChat(first.id);
       saveChats();
-      localStorage.setItem(STORAGE_KEYS.ACTIVE_CHAT, activeChatId);
     } else if (!chats.some((c) => c.id === activeChatId)) {
-      activeChatId = chats[0].id;
-      localStorage.setItem(STORAGE_KEYS.ACTIVE_CHAT, activeChatId);
+      safeSetActiveChat(chats[0].id);
     }
   }
 
@@ -166,21 +191,13 @@
   }
 
   function isLocalHost() {
-    const host = (location.hostname || "").toLowerCase();
-    return (
-      host === "localhost" ||
-      host === "127.0.0.1" ||
-      host === "::1" ||
-      host === "[::1]"
-    );
+    const h = (location.hostname || "").toLowerCase();
+    return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
   }
 
   function isSeekUpstreamUrl(baseUrl) {
     const normalized = normalizeBaseUrl(baseUrl).toLowerCase();
-    return (
-      normalized.includes("100milionseek.top") ||
-      normalized.includes("100millionseek.top")
-    );
+    return normalized.includes("100milionseek.top") || normalized.includes("100millionseek.top");
   }
 
   async function fetchWithSingleRetry(url, init) {
@@ -188,45 +205,28 @@
       return await fetch(url, init);
     } catch (err) {
       if (err && err.name === "AbortError") throw err;
-      await new Promise((resolve) => setTimeout(resolve, 1200));
+      await new Promise((r) => setTimeout(r, 1200));
       return await fetch(url, init);
     }
   }
 
   async function postChatCompletion(baseUrl, apiKey, payload, signal) {
-    const normalized = normalizeBaseUrl(baseUrl);
-    const directUrl = normalized + "/chat/completions";
+    const directUrl = normalizeBaseUrl(baseUrl) + "/chat/completions";
     const headers = {
       "Content-Type": "application/json",
       Authorization: "Bearer " + apiKey.trim(),
     };
-    const isSeekUpstream = isSeekUpstreamUrl(normalized);
+    const isSeekUpstream = isSeekUpstreamUrl(baseUrl);
     const useKeepaliveStream = isSeekUpstream && !isLocalHost();
-    const effectivePayload =
-      payload && typeof payload === "object"
-        ? {
-            ...payload,
-            ...(isSeekUpstream ? { tool_choice: "none" } : {}),
-            ...(useKeepaliveStream ? { stream: true } : {}),
-          }
-        : payload;
-    const body = JSON.stringify(effectivePayload);
+    const requestPayload = isSeekUpstream
+      ? { ...payload, tool_choice: "none", stream: useKeepaliveStream ? true : Boolean(payload.stream) }
+      : payload;
+    const body = JSON.stringify(requestPayload);
 
     if (isSeekUpstream) {
       const host = (location.hostname || "").toLowerCase();
-      const isLocalOrVercel = isLocalHost() || host.endsWith(".vercel.app");
-
-      if (!isLocalOrVercel) {
+      if (!isLocalHost() && !host.endsWith(".vercel.app")) {
         return await fetchWithSingleRetry("https://seekchat-web.vercel.app/api/chat", {
-          method: "POST",
-          headers,
-          body,
-          signal,
-        });
-      }
-
-      if (host.endsWith(".vercel.app")) {
-        return await fetchWithSingleRetry("/api/chat", {
           method: "POST",
           headers,
           body,
@@ -252,10 +252,39 @@
     return await fetchWithSingleRetry(directUrl, { method: "POST", headers, body, signal });
   }
 
+  async function fetchModelsList(baseUrl, apiKey) {
+    const headers = { Authorization: "Bearer " + apiKey.trim() };
+    const isSeekUpstream = isSeekUpstreamUrl(baseUrl);
+
+    if (isSeekUpstream) {
+      const host = (location.hostname || "").toLowerCase();
+      if (!isLocalHost() && !host.endsWith(".vercel.app")) {
+        return await fetch("https://seekchat-web.vercel.app/api/chat?target=models", {
+          method: "GET",
+          headers,
+        });
+      }
+      try {
+        const proxyRes = await fetch("/proxy/v1/models", { method: "GET", headers });
+        if (proxyRes.status !== 404 && proxyRes.status !== 405) {
+          return proxyRes;
+        }
+      } catch {
+        // fall through to direct
+      }
+    }
+
+    return await fetch(normalizeBaseUrl(baseUrl) + "/models", { method: "GET", headers });
+  }
+
   function applyTheme(theme) {
     const t = theme === "light" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", t);
-    localStorage.setItem(STORAGE_KEYS.THEME, t);
+    try {
+      localStorage.setItem(STORAGE_KEYS.THEME, t);
+    } catch {
+      // ignore
+    }
     els.themeToggleBtn.textContent = t === "dark" ? "☀" : "☾";
   }
 
@@ -266,7 +295,23 @@
 
   function renderChatList() {
     els.chatList.innerHTML = "";
-    chats.forEach((chat) => {
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = q
+      ? chats.filter((c) => {
+          if ((c.title || "").toLowerCase().includes(q)) return true;
+          return (c.messages || []).some((m) => (m.content || "").toLowerCase().includes(q));
+        })
+      : chats;
+
+    if (!filtered.length) {
+      const empty = document.createElement("div");
+      empty.className = "chat-empty-search";
+      empty.textContent = "No matching chats";
+      els.chatList.appendChild(empty);
+      return;
+    }
+
+    filtered.forEach((chat) => {
       const btn = document.createElement("div");
       btn.className = "chat-item" + (chat.id === activeChatId ? " active" : "");
       btn.setAttribute("role", "button");
@@ -276,8 +321,21 @@
       titleSpan.className = "chat-item-title";
       titleSpan.textContent = chat.title || "New Chat";
 
+      const actionsWrap = document.createElement("div");
+      actionsWrap.className = "chat-item-actions";
+
+      const renameBtn = document.createElement("button");
+      renameBtn.className = "chat-item-btn";
+      renameBtn.type = "button";
+      renameBtn.title = "Rename chat";
+      renameBtn.textContent = "✎";
+      renameBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        renameChatInline(chat, titleSpan);
+      });
+
       const delBtn = document.createElement("button");
-      delBtn.className = "chat-item-del";
+      delBtn.className = "chat-item-btn del";
       delBtn.type = "button";
       delBtn.title = "Delete chat";
       delBtn.textContent = "✕";
@@ -287,10 +345,15 @@
       });
 
       btn.addEventListener("click", () => {
-        activeChatId = chat.id;
-        localStorage.setItem(STORAGE_KEYS.ACTIVE_CHAT, activeChatId);
+        editingMessageIndex = -1;
+        safeSetActiveChat(chat.id);
         closeSidebar();
         renderAll();
+      });
+
+      btn.addEventListener("dblclick", (e) => {
+        e.stopPropagation();
+        renameChatInline(chat, titleSpan);
       });
 
       btn.addEventListener("keydown", (e) => {
@@ -300,9 +363,39 @@
         }
       });
 
+      actionsWrap.appendChild(renameBtn);
+      actionsWrap.appendChild(delBtn);
       btn.appendChild(titleSpan);
-      btn.appendChild(delBtn);
+      btn.appendChild(actionsWrap);
       els.chatList.appendChild(btn);
+    });
+  }
+
+  function renameChatInline(chat, titleSpan) {
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "chat-search";
+    input.value = chat.title || "New Chat";
+    titleSpan.replaceWith(input);
+    input.focus();
+    input.select();
+
+    const commit = () => {
+      const next = input.value.trim();
+      if (next) chat.title = next.slice(0, 60);
+      saveChats();
+      renderAll();
+    };
+
+    input.addEventListener("blur", commit);
+    input.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter") {
+        e.preventDefault();
+        input.blur();
+      } else if (e.key === "Escape") {
+        renderAll();
+      }
     });
   }
 
@@ -311,21 +404,76 @@
     if (!chats.length) {
       const fresh = createChatObj();
       chats.push(fresh);
-      activeChatId = fresh.id;
+      safeSetActiveChat(fresh.id);
     } else if (activeChatId === id) {
-      activeChatId = chats[0].id;
+      safeSetActiveChat(chats[0].id);
     }
+    editingMessageIndex = -1;
     saveChats();
-    localStorage.setItem(STORAGE_KEYS.ACTIVE_CHAT, activeChatId);
     renderAll();
   }
 
-  // Safe DOM-based Markdown renderer (handles code blocks, inline code, headings, lists, bold/italic, links)
+  function extForLang(lang) {
+    const map = {
+      html: "html",
+      htm: "html",
+      svg: "svg",
+      javascript: "js",
+      js: "js",
+      typescript: "ts",
+      ts: "ts",
+      python: "py",
+      py: "py",
+      css: "css",
+      json: "json",
+      sql: "sql",
+      bash: "sh",
+      sh: "sh",
+      powershell: "ps1",
+      ps1: "ps1",
+      markdown: "md",
+      md: "md",
+    };
+    return map[(lang || "").toLowerCase()] || "txt";
+  }
+
+  function downloadTextFile(filename, content, mime = "text/plain;charset=utf-8") {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function openCodePreview(lang, codeText) {
+    const lower = (lang || "").toLowerCase();
+    const isSvg = lower === "svg";
+    const htmlDoc = isSvg
+      ? `<!DOCTYPE html><html><body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#111;">${codeText}</body></html>`
+      : codeText;
+    previewState = {
+      html: htmlDoc,
+      filename: isSvg ? "graphic.svg" : "index.html",
+      raw: codeText,
+    };
+    els.previewModalTitle.textContent = isSvg ? "SVG Preview" : "HTML Preview";
+    els.previewFrame.srcdoc = htmlDoc;
+    els.previewModal.classList.remove("hidden");
+  }
+
+  function closeCodePreview() {
+    els.previewModal.classList.add("hidden");
+    els.previewFrame.srcdoc = "";
+  }
+
+  // Safe DOM-based Markdown renderer
   function renderMarkdownInto(container, text) {
     container.innerHTML = "";
     const normalized = (text || "").replace(/\r\n/g, "\n");
     const segments = [];
-    const fenceRegex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
+    const fenceRegex = /\`\`\`([a-zA-Z0-9_-]*)\n([\s\S]*?)\`\`\`/g;
     let lastIdx = 0;
     let match;
 
@@ -349,6 +497,34 @@
         header.className = "code-header";
         const langEl = document.createElement("span");
         langEl.textContent = seg.lang;
+
+        const actions = document.createElement("div");
+        actions.className = "code-actions";
+        const lowerLang = seg.lang.toLowerCase();
+        const looksHtml =
+          lowerLang === "html" ||
+          lowerLang === "htm" ||
+          lowerLang === "svg" ||
+          (lowerLang === "xml" && seg.content.includes("<svg"));
+
+        if (looksHtml) {
+          const previewBtn = document.createElement("button");
+          previewBtn.className = "btn btn-ghost btn-sm";
+          previewBtn.type = "button";
+          previewBtn.textContent = "Preview";
+          previewBtn.addEventListener("click", () => openCodePreview(lowerLang, seg.content));
+          actions.appendChild(previewBtn);
+        }
+
+        const dlBtn = document.createElement("button");
+        dlBtn.className = "btn btn-ghost btn-sm";
+        dlBtn.type = "button";
+        dlBtn.textContent = "Download";
+        dlBtn.addEventListener("click", () => {
+          downloadTextFile(`snippet.${extForLang(seg.lang)}`, seg.content);
+        });
+        actions.appendChild(dlBtn);
+
         const copyBtn = document.createElement("button");
         copyBtn.className = "btn btn-ghost btn-sm";
         copyBtn.type = "button";
@@ -360,8 +536,10 @@
             copyBtn.textContent = "Copy";
           }, 1500);
         });
+        actions.appendChild(copyBtn);
+
         header.appendChild(langEl);
-        header.appendChild(copyBtn);
+        header.appendChild(actions);
 
         const pre = document.createElement("pre");
         const code = document.createElement("code");
@@ -375,6 +553,23 @@
         renderRichTextBlocks(container, seg.content);
       }
     });
+  }
+
+  function isTableRow(line) {
+    const trimmed = line.trim();
+    return trimmed.startsWith("|") && trimmed.endsWith("|") && trimmed.length > 2;
+  }
+
+  function isTableDivider(line) {
+    return /^\|(?:\s*:?-+:?\s*\|)+$/.test(line.trim());
+  }
+
+  function splitTableRow(line) {
+    return line
+      .trim()
+      .slice(1, -1)
+      .split("|")
+      .map((c) => c.trim());
   }
 
   function renderRichTextBlocks(container, text) {
@@ -399,15 +594,69 @@
       }
     };
 
-    lines.forEach((line) => {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
       const headingMatch = /^(#{1,3})\s+(.+)$/.exec(line);
       const ulMatch = /^\s*[-*]\s+(.+)$/.exec(line);
       const olMatch = /^\s*\d+\.\s+(.+)$/.exec(line);
+      const quoteMatch = /^\s*>\s?(.*)$/.exec(line);
+      const hrMatch = /^\s*([-*_])\1{2,}\s*$/.test(line);
 
       if (!line.trim()) {
         flushPara();
         flushList();
-        return;
+        continue;
+      }
+
+      if (isTableRow(line) && i + 1 < lines.length && isTableDivider(lines[i + 1])) {
+        flushPara();
+        flushList();
+        const wrap = document.createElement("div");
+        wrap.className = "table-wrap";
+        const table = document.createElement("table");
+        const thead = document.createElement("thead");
+        const headTr = document.createElement("tr");
+        splitTableRow(line).forEach((cell) => {
+          const th = document.createElement("th");
+          appendInlineFormatted(th, cell);
+          headTr.appendChild(th);
+        });
+        thead.appendChild(headTr);
+        table.appendChild(thead);
+
+        const tbody = document.createElement("tbody");
+        i += 2;
+        while (i < lines.length && isTableRow(lines[i])) {
+          const tr = document.createElement("tr");
+          splitTableRow(lines[i]).forEach((cell) => {
+            const td = document.createElement("td");
+            appendInlineFormatted(td, cell);
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+          i++;
+        }
+        i--;
+        table.appendChild(tbody);
+        wrap.appendChild(table);
+        container.appendChild(wrap);
+        continue;
+      }
+
+      if (hrMatch) {
+        flushPara();
+        flushList();
+        container.appendChild(document.createElement("hr"));
+        continue;
+      }
+
+      if (quoteMatch) {
+        flushPara();
+        flushList();
+        const bq = document.createElement("blockquote");
+        appendInlineFormatted(bq, quoteMatch[1]);
+        container.appendChild(bq);
+        continue;
       }
 
       if (headingMatch) {
@@ -417,7 +666,7 @@
         const h = document.createElement(tag);
         appendInlineFormatted(h, headingMatch[2]);
         container.appendChild(h);
-        return;
+        continue;
       }
 
       if (ulMatch || olMatch) {
@@ -431,19 +680,20 @@
         const li = document.createElement("li");
         appendInlineFormatted(li, (ulMatch || olMatch)[1]);
         listEl.appendChild(li);
-        return;
+        continue;
       }
 
       flushList();
       paraLines.push(line);
-    });
+    }
 
     flushPara();
     flushList();
   }
 
   function appendInlineFormatted(parent, text) {
-    const tokenRegex = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\(https?:\/\/[^\s)]+\))/g;
+    const tokenRegex =
+      /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|~~[^~]+~~|\[[^\]]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>"')\]]+)/g;
     let lastIdx = 0;
     let match;
 
@@ -460,6 +710,14 @@
         const strong = document.createElement("strong");
         strong.textContent = token.slice(2, -2);
         parent.appendChild(strong);
+      } else if (token.startsWith("*")) {
+        const em = document.createElement("em");
+        em.textContent = token.slice(1, -1);
+        parent.appendChild(em);
+      } else if (token.startsWith("~~")) {
+        const del = document.createElement("del");
+        del.textContent = token.slice(2, -2);
+        parent.appendChild(del);
       } else if (token.startsWith("[")) {
         const linkMatch = /^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/.exec(token);
         if (linkMatch) {
@@ -472,6 +730,13 @@
         } else {
           parent.appendChild(document.createTextNode(token));
         }
+      } else if (token.startsWith("http://") || token.startsWith("https://")) {
+        const a = document.createElement("a");
+        a.href = token;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = token;
+        parent.appendChild(a);
       }
       lastIdx = tokenRegex.lastIndex;
     }
@@ -489,18 +754,23 @@
     const hasMessages = chat.messages.length > 0;
     els.emptyState.classList.toggle("hidden", hasMessages);
 
-    chat.messages.forEach((msg) => {
+    chat.messages.forEach((msg, idx) => {
       const row = document.createElement("div");
       row.className = "message-row " + msg.role;
 
       const meta = document.createElement("div");
       meta.className = "message-meta";
-      meta.textContent =
+      const labelSpan = document.createElement("span");
+      labelSpan.textContent =
         msg.role === "user" ? "You" : msg.role === "error" ? "Error" : settings.model || "Assistant";
+      meta.appendChild(labelSpan);
 
-      if (msg.role === "assistant" && msg.content) {
+      const actions = document.createElement("div");
+      actions.className = "msg-actions";
+
+      if (msg.content) {
         const copyMsgBtn = document.createElement("button");
-        copyMsgBtn.className = "btn btn-ghost btn-sm";
+        copyMsgBtn.className = "msg-action-btn";
         copyMsgBtn.type = "button";
         copyMsgBtn.textContent = "Copy";
         copyMsgBtn.addEventListener("click", () => {
@@ -510,8 +780,45 @@
             copyMsgBtn.textContent = "Copy";
           }, 1400);
         });
-        meta.appendChild(copyMsgBtn);
+        actions.appendChild(copyMsgBtn);
       }
+
+      if (msg.role === "user" && !activeAbortController) {
+        const editBtn = document.createElement("button");
+        editBtn.className = "msg-action-btn";
+        editBtn.type = "button";
+        editBtn.textContent = "Edit";
+        editBtn.addEventListener("click", () => {
+          editingMessageIndex = idx;
+          renderMessages();
+        });
+        actions.appendChild(editBtn);
+      }
+
+      if ((msg.role === "assistant" || msg.role === "error") && !activeAbortController) {
+        const regenBtn = document.createElement("button");
+        regenBtn.className = "msg-action-btn";
+        regenBtn.type = "button";
+        regenBtn.textContent = "Regenerate";
+        regenBtn.addEventListener("click", () => regenerateFromIndex(idx));
+        actions.appendChild(regenBtn);
+      }
+
+      if (!activeAbortController) {
+        const delMsgBtn = document.createElement("button");
+        delMsgBtn.className = "msg-action-btn";
+        delMsgBtn.type = "button";
+        delMsgBtn.textContent = "Delete";
+        delMsgBtn.addEventListener("click", () => {
+          chat.messages.splice(idx, 1);
+          editingMessageIndex = -1;
+          saveChats();
+          renderAll();
+        });
+        actions.appendChild(delMsgBtn);
+      }
+
+      meta.appendChild(actions);
 
       const bubble = document.createElement("div");
       bubble.className = "message-bubble";
@@ -546,7 +853,45 @@
         }
       }
 
-      if (msg.role === "user") {
+      if (msg.role === "user" && editingMessageIndex === idx) {
+        const editWrap = document.createElement("div");
+        editWrap.className = "edit-msg-wrap";
+        const ta = document.createElement("textarea");
+        ta.className = "edit-msg-textarea";
+        ta.value = msg.content || "";
+        const btnRow = document.createElement("div");
+        btnRow.className = "edit-msg-actions";
+
+        const cancelBtn = document.createElement("button");
+        cancelBtn.className = "btn btn-ghost btn-sm";
+        cancelBtn.type = "button";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.addEventListener("click", () => {
+          editingMessageIndex = -1;
+          renderMessages();
+        });
+
+        const saveResendBtn = document.createElement("button");
+        saveResendBtn.className = "btn btn-primary btn-sm";
+        saveResendBtn.type = "button";
+        saveResendBtn.textContent = "Save & Resend";
+        saveResendBtn.addEventListener("click", () => {
+          const updatedText = ta.value.trim();
+          if (!updatedText && (!msg.attachments || !msg.attachments.length)) return;
+          msg.content = updatedText;
+          chat.messages.splice(idx + 1);
+          editingMessageIndex = -1;
+          saveChats();
+          renderAll();
+          runCompletionForChat(chat);
+        });
+
+        btnRow.appendChild(cancelBtn);
+        btnRow.appendChild(saveResendBtn);
+        editWrap.appendChild(ta);
+        editWrap.appendChild(btnRow);
+        bubble.appendChild(editWrap);
+      } else if (msg.role === "user") {
         if (msg.content) {
           const textNode = document.createElement("p");
           textNode.textContent = msg.content;
@@ -567,8 +912,8 @@
           bubble.appendChild(details);
         }
         const mdHost = document.createElement("div");
-        const fallbackText = msg.reasoning ? "" : msg.pendingLabel || "...";
-        renderMarkdownInto(mdHost, msg.content || fallbackText);
+        const waitingText = msg.pendingLabel || "...";
+        renderMarkdownInto(mdHost, msg.content || (msg.reasoning ? "" : waitingText));
         bubble.appendChild(mdHost);
       }
 
@@ -591,8 +936,11 @@
     if (settings.systemPrompt && settings.systemPrompt.trim()) {
       apiMessages.push({ role: "system", content: settings.systemPrompt.trim() });
     }
-    chat.messages.forEach((m) => {
-      if (m.role === "error") return;
+    const nonErrorMsgs = chat.messages.filter((m) => m.role !== "error");
+    const limit = Number(settings.historyLimit || 0);
+    const slice = limit > 0 ? nonErrorMsgs.slice(-limit) : nonErrorMsgs;
+
+    slice.forEach((m) => {
       if (m.role === "user") {
         const atts = Array.isArray(m.attachments) ? m.attachments : [];
         const textAtts = atts.filter((a) => a.kind === "text" && a.text);
@@ -631,6 +979,20 @@
     els.promptInput.disabled = busy;
   }
 
+  function regenerateFromIndex(idx) {
+    const chat = getActiveChat();
+    if (!chat.messages.length || activeAbortController) return;
+    let cutAt = idx;
+    while (cutAt > 0 && chat.messages[cutAt - 1].role !== "user") {
+      cutAt--;
+    }
+    if (cutAt <= 0 && chat.messages[0]?.role !== "user") return;
+    chat.messages.splice(cutAt);
+    saveChats();
+    renderAll();
+    runCompletionForChat(chat);
+  }
+
   async function sendPrompt(text) {
     const trimmed = (text || "").trim();
     if (pendingAttachments.some((a) => a.loading)) return;
@@ -664,12 +1026,15 @@
     clearPendingAttachments();
     els.promptInput.value = "";
     autoResizeTextarea();
+    await runCompletionForChat(chat);
+  }
 
+  async function runCompletionForChat(chat) {
     const assistantMsg = {
       role: "assistant",
       content: "",
       reasoning: "",
-      pendingLabel: "Waiting for server... (0s)",
+      pendingLabel: "Waiting for server...",
     };
     chat.messages.push(assistantMsg);
     saveChats();
@@ -677,25 +1042,25 @@
 
     setBusy(true);
     activeAbortController = new AbortController();
-
     const startedAt = Date.now();
-    let firstTokenReceived = false;
-    const waitTimer = setInterval(() => {
-      if (firstTokenReceived) {
-        clearInterval(waitTimer);
-        return;
+    const waitTicker = setInterval(() => {
+      if (!assistantMsg.content && !assistantMsg.reasoning && assistantMsg.pendingLabel) {
+        const sec = Math.floor((Date.now() - startedAt) / 1000);
+        assistantMsg.pendingLabel = `Waiting for server... (${sec}s)`;
+        renderMessages();
       }
-      const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
-      assistantMsg.pendingLabel = `Waiting for server... (${elapsedSec}s)`;
-      renderMessages();
     }, 1000);
 
     const payload = {
       model: (settings.model || DEFAULT_SETTINGS.model).trim(),
-      messages: buildApiMessages(chat).slice(0, -1), // exclude empty placeholder
+      messages: buildApiMessages(chat).slice(0, -1),
       temperature: Number(settings.temperature ?? 0.7),
       stream: Boolean(settings.stream),
     };
+    const maxTok = Number(settings.maxTokens);
+    if (Number.isFinite(maxTok) && maxTok >= 64) {
+      payload.max_tokens = Math.floor(maxTok);
+    }
 
     const handleSseLine = (rawLine, deferRender = false) => {
       const line = rawLine.trim();
@@ -719,12 +1084,7 @@
           assistantMsg.content += deltaContent;
           updated = true;
         }
-        if (updated) {
-          firstTokenReceived = true;
-          clearInterval(waitTimer);
-          delete assistantMsg.pendingLabel;
-          if (!deferRender) renderMessages();
-        }
+        if (updated && !deferRender) renderMessages();
       } catch (parseErr) {
         if (parseErr instanceof SyntaxError) {
           // ignore partial SSE JSON
@@ -754,6 +1114,7 @@
         const decoder = new TextDecoder();
         let buffer = "";
         let finished = false;
+        const deferRender = !payload.stream;
 
         while (!finished) {
           const { done, value } = await reader.read();
@@ -763,7 +1124,7 @@
           buffer = lines.pop() || "";
 
           for (const rawLine of lines) {
-            if (handleSseLine(rawLine, !payload.stream)) {
+            if (handleSseLine(rawLine, deferRender)) {
               finished = true;
               break;
             }
@@ -771,7 +1132,7 @@
         }
 
         if (!finished && buffer.trim()) {
-          handleSseLine(buffer, !payload.stream);
+          handleSseLine(buffer, deferRender);
         }
       } else {
         const rawText = await res.text();
@@ -792,76 +1153,37 @@
         }
       }
 
-      firstTokenReceived = true;
-      clearInterval(waitTimer);
       delete assistantMsg.pendingLabel;
-
       if (!assistantMsg.content && !assistantMsg.reasoning) {
         assistantMsg.content = "(No response content returned.)";
       } else if (!assistantMsg.content && assistantMsg.reasoning) {
         assistantMsg.content = "(Model stopped after reasoning without a final answer.)";
       }
     } catch (err) {
+      delete assistantMsg.pendingLabel;
       if (err.name === "AbortError") {
         if (!assistantMsg.content && !assistantMsg.reasoning) {
           assistantMsg.content = "(Generation stopped.)";
         }
+      } else if (assistantMsg.content || assistantMsg.reasoning) {
+        assistantMsg.content += `\n\n[Stream interrupted: ${err.message || "Network error"}]`;
       } else {
+        chat.messages.pop();
+        const detail = err?.message || "Network error";
         const isFetchErr = err instanceof TypeError;
-        const detail = err?.message || String(err || "Unknown error");
-        if (assistantMsg.content || assistantMsg.reasoning) {
-          assistantMsg.content =
-            (assistantMsg.content ? assistantMsg.content + "\n\n" : "") +
-            `[Stream interrupted: ${detail}]`;
-        } else {
-          chat.messages.pop();
-          const hint = isFetchErr
-            ? `Connection failed (${detail}). Please check your internet connection or Base URL in Settings.`
-            : detail;
-          chat.messages.push({ role: "error", content: hint });
-        }
+        const msg = isFetchErr
+          ? `Connection failed (${detail}). Please check your internet connection or Base URL in Settings.`
+          : detail;
+        chat.messages.push({ role: "error", content: msg });
       }
     } finally {
-      firstTokenReceived = true;
-      clearInterval(waitTimer);
+      clearInterval(waitTicker);
       delete assistantMsg.pendingLabel;
       activeAbortController = null;
       setBusy(false);
       saveChats();
       renderAll();
     }
-  }
-
-  function openSidebar() {
-    els.sidebar.classList.add("open");
-    els.sidebarBackdrop.classList.add("open");
-  }
-
-  function closeSidebar() {
-    els.sidebar.classList.remove("open");
-    els.sidebarBackdrop.classList.remove("open");
-  }
-
-  function openSettings() {
-    els.apiKeyInput.value = settings.apiKey || "";
-    els.baseUrlInput.value = settings.baseUrl || DEFAULT_SETTINGS.baseUrl;
-    els.modelInput.value = settings.model || DEFAULT_SETTINGS.model;
-    els.systemPromptInput.value = settings.systemPrompt || "";
-    els.temperatureInput.value = String(settings.temperature ?? 0.7);
-    els.tempValueLabel.textContent = String(settings.temperature ?? 0.7);
-    els.streamToggle.checked = Boolean(settings.stream);
-    els.testResult.classList.add("hidden");
-    els.settingsModal.classList.remove("hidden");
-  }
-
-  function closeSettings() {
-    els.settingsModal.classList.add("hidden");
-  }
-
-  function showTestMessage(msg, ok) {
-    els.testResult.textContent = msg;
-    els.testResult.className = "test-result " + (ok ? "ok" : "err");
-    els.testResult.classList.remove("hidden");
   }
 
   function formatBytes(bytes) {
@@ -896,7 +1218,6 @@
     const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
     const chunks = [];
     let totalLen = 0;
-    let truncated = false;
 
     for (let i = 1; i <= pdf.numPages; i++) {
       const page = await pdf.getPage(i);
@@ -906,7 +1227,6 @@
         const block = `--- Page ${i} ---\n${pageText}`;
         if (totalLen + block.length > MAX_TEXT_CHARS) {
           chunks.push(block.slice(0, MAX_TEXT_CHARS - totalLen) + "\n[...truncated]");
-          truncated = true;
           break;
         }
         chunks.push(block);
@@ -918,7 +1238,7 @@
     if (!combined) {
       throw new Error("No extractable text found in PDF.");
     }
-    return truncated ? combined : combined;
+    return combined;
   }
 
   function readFileAsDataUrl(file) {
@@ -989,7 +1309,7 @@
       const entry = {
         id,
         kind: file.type.startsWith("image/") ? "image" : "text",
-        name: file.name,
+        name: file.name || `pasted-${Date.now()}.png`,
         size: file.size,
         loading: true,
       };
@@ -999,7 +1319,7 @@
       try {
         if (entry.kind === "image") {
           entry.dataUrl = await readFileAsDataUrl(file);
-        } else if (file.type === "application/pdf" || /\.pdf$/i.test(file.name)) {
+        } else if (file.type === "application/pdf" || /\.pdf$/i.test(entry.name)) {
           entry.text = await extractPdfText(file);
         } else {
           let txt = await file.text();
@@ -1026,6 +1346,40 @@
     renderAttachmentPreview();
   }
 
+  function openSidebar() {
+    els.sidebar.classList.add("open");
+    els.sidebarBackdrop.classList.add("open");
+  }
+
+  function closeSidebar() {
+    els.sidebar.classList.remove("open");
+    els.sidebarBackdrop.classList.remove("open");
+  }
+
+  function openSettings() {
+    els.apiKeyInput.value = settings.apiKey || "";
+    els.baseUrlInput.value = settings.baseUrl || DEFAULT_SETTINGS.baseUrl;
+    els.modelInput.value = settings.model || DEFAULT_SETTINGS.model;
+    els.systemPromptInput.value = settings.systemPrompt || "";
+    els.maxTokensInput.value = settings.maxTokens || "";
+    els.historyLimitInput.value = String(settings.historyLimit || 0);
+    els.temperatureInput.value = String(settings.temperature ?? 0.7);
+    els.tempValueLabel.textContent = String(settings.temperature ?? 0.7);
+    els.streamToggle.checked = Boolean(settings.stream);
+    els.testResult.classList.add("hidden");
+    els.settingsModal.classList.remove("hidden");
+  }
+
+  function closeSettings() {
+    els.settingsModal.classList.add("hidden");
+  }
+
+  function showTestMessage(msg, ok) {
+    els.testResult.textContent = msg;
+    els.testResult.className = "test-result " + (ok ? "ok" : "err");
+    els.testResult.classList.remove("hidden");
+  }
+
   function autoResizeTextarea() {
     els.promptInput.style.height = "auto";
     els.promptInput.style.height = Math.min(els.promptInput.scrollHeight, 180) + "px";
@@ -1039,31 +1393,61 @@
   els.newChatBtn.addEventListener("click", () => {
     const fresh = createChatObj();
     chats.unshift(fresh);
-    activeChatId = fresh.id;
+    editingMessageIndex = -1;
     saveChats();
-    localStorage.setItem(STORAGE_KEYS.ACTIVE_CHAT, activeChatId);
+    safeSetActiveChat(fresh.id);
     closeSidebar();
     renderAll();
     els.promptInput.focus();
+  });
+
+  els.chatSearchInput.addEventListener("input", () => {
+    searchQuery = els.chatSearchInput.value || "";
+    renderChatList();
   });
 
   els.clearChatBtn.addEventListener("click", () => {
     const chat = getActiveChat();
     chat.messages = [];
     chat.title = "New Chat";
+    editingMessageIndex = -1;
     saveChats();
     renderAll();
   });
 
-  els.exportChatBtn.addEventListener("click", () => {
+  els.exportChatBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const isHidden = els.exportMenu.classList.toggle("hidden");
+    els.exportChatBtn.setAttribute("aria-expanded", String(!isHidden));
+  });
+
+  els.exportMdBtn.addEventListener("click", () => {
+    els.exportMenu.classList.add("hidden");
     const chat = getActiveChat();
-    const blob = new Blob([JSON.stringify(chat, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = (chat.title || "chat").replace(/[^a-z0-9_-]+/gi, "_") + ".json";
-    a.click();
-    URL.revokeObjectURL(url);
+    const md = [
+      `# ${chat.title || "Chat"}`,
+      "",
+      ...chat.messages.map((m) => {
+        const who = m.role === "user" ? "User" : m.role === "error" ? "Error" : "Assistant";
+        return `## ${who}\n\n${m.content || ""}\n`;
+      }),
+    ].join("\n");
+    const slug = (chat.title || "chat").replace(/[^a-z0-9_-]+/gi, "_");
+    downloadTextFile(`${slug}.md`, md, "text/markdown;charset=utf-8");
+  });
+
+  els.exportJsonBtn.addEventListener("click", () => {
+    els.exportMenu.classList.add("hidden");
+    const chat = getActiveChat();
+    const slug = (chat.title || "chat").replace(/[^a-z0-9_-]+/gi, "_");
+    downloadTextFile(`${slug}.json`, JSON.stringify(chat, null, 2), "application/json");
+  });
+
+  document.addEventListener("click", (e) => {
+    if (!els.exportMenu.classList.contains("hidden") && !e.target.closest(".export-menu-wrap")) {
+      els.exportMenu.classList.add("hidden");
+      els.exportChatBtn.setAttribute("aria-expanded", "false");
+    }
   });
 
   els.themeToggleBtn.addEventListener("click", () => {
@@ -1076,6 +1460,18 @@
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       els.chatForm.requestSubmit();
+    }
+  });
+
+  els.promptInput.addEventListener("paste", (e) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const files = items
+      .filter((item) => item.kind === "file")
+      .map((item) => item.getAsFile())
+      .filter(Boolean);
+    if (files.length) {
+      e.preventDefault();
+      handleFilesSelected(files);
     }
   });
 
@@ -1113,6 +1509,33 @@
     if (e.target === els.settingsModal) closeSettings();
   });
 
+  els.closePreviewBtn.addEventListener("click", closeCodePreview);
+  els.previewModal.addEventListener("click", (e) => {
+    if (e.target === els.previewModal) closeCodePreview();
+  });
+
+  els.previewOpenTabBtn.addEventListener("click", () => {
+    const blob = new Blob([previewState.html], { type: "text/html;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    window.open(url, "_blank", "noopener,noreferrer");
+  });
+
+  els.previewDownloadBtn.addEventListener("click", () => {
+    downloadTextFile(previewState.filename, previewState.raw || previewState.html);
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      openSidebar();
+      els.chatSearchInput.focus();
+    } else if (e.key === "Escape") {
+      if (!els.previewModal.classList.contains("hidden")) closeCodePreview();
+      if (!els.settingsModal.classList.contains("hidden")) closeSettings();
+      if (!els.exportMenu.classList.contains("hidden")) els.exportMenu.classList.add("hidden");
+    }
+  });
+
   els.toggleKeyVisBtn.addEventListener("click", () => {
     const isPass = els.apiKeyInput.type === "password";
     els.apiKeyInput.type = isPass ? "text" : "password";
@@ -1123,6 +1546,42 @@
     els.tempValueLabel.textContent = els.temperatureInput.value;
   });
 
+  els.fetchModelsBtn.addEventListener("click", async () => {
+    const key = els.apiKeyInput.value.trim();
+    const base = normalizeBaseUrl(els.baseUrlInput.value);
+    if (!key) {
+      showTestMessage("Enter an API key first.", false);
+      return;
+    }
+    showTestMessage("Fetching models...", true);
+    try {
+      const res = await fetchModelsList(base, key);
+      if (!res.ok) {
+        const txt = await res.text();
+        showTestMessage(`Model fetch failed (${res.status}): ${txt.slice(0, 120)}`, false);
+        return;
+      }
+      const data = await res.json();
+      const ids = (Array.isArray(data?.data) ? data.data : [])
+        .map((m) => m.id)
+        .filter(Boolean);
+      if (ids.length) {
+        els.modelSuggestions.innerHTML = "";
+        ids.forEach((id) => {
+          const opt = document.createElement("option");
+          opt.value = id;
+          els.modelSuggestions.appendChild(opt);
+        });
+      }
+      const rem = res.headers.get("x-quota-remaining");
+      const lim = res.headers.get("x-quota-limit");
+      const quotaNote = rem && lim ? ` · Quota left: ${Number(rem).toLocaleString()} / ${Number(lim).toLocaleString()}` : "";
+      showTestMessage(`Loaded ${ids.length} model(s): ${ids.join(", ")}${quotaNote}`, true);
+    } catch {
+      showTestMessage("Could not fetch models from endpoint.", false);
+    }
+  });
+
   els.settingsForm.addEventListener("submit", (e) => {
     e.preventDefault();
     settings = {
@@ -1130,6 +1589,8 @@
       baseUrl: normalizeBaseUrl(els.baseUrlInput.value),
       model: els.modelInput.value.trim() || DEFAULT_SETTINGS.model,
       systemPrompt: els.systemPromptInput.value.trim(),
+      maxTokens: els.maxTokensInput.value ? Number(els.maxTokensInput.value) : "",
+      historyLimit: Number(els.historyLimitInput.value || 0),
       temperature: Number(els.temperatureInput.value),
       stream: els.streamToggle.checked,
     };
@@ -1155,30 +1616,31 @@
         max_tokens: 8,
         stream: true,
       });
-      const ms = Math.round(performance.now() - t0);
       if (!res.ok) {
+        const ms = Math.round(performance.now() - t0);
         const txt = await res.text();
         showTestMessage(`Failed (${res.status}) in ${ms}ms: ${txt.slice(0, 140)}`, false);
         return;
       }
       const raw = await res.text();
+      const ms = Math.round(performance.now() - t0);
       if (raw.includes('"error"')) {
-        let errMsg = raw.slice(0, 180);
-        for (const line of raw.split("\n")) {
-          const trimmed = line.trim();
-          const jsonPart = trimmed.startsWith("data:") ? trimmed.slice(5).trim() : trimmed;
-          if (!jsonPart || jsonPart === "[DONE]") continue;
-          try {
-            const parsed = JSON.parse(jsonPart);
-            if (parsed?.error?.message) {
-              errMsg = parsed.error.message;
-              break;
+        try {
+          const lines = raw.split("\n").filter((l) => l.trim().startsWith("data:"));
+          for (const l of lines) {
+            const d = l.replace(/^data:\s*/, "").trim();
+            if (d && d !== "[DONE]") {
+              const parsed = JSON.parse(d);
+              if (parsed.error) {
+                showTestMessage(`Failed in ${ms}ms: ${parsed.error.message || d}`, false);
+                return;
+              }
             }
-          } catch {
-            // ignore non-JSON lines
           }
+        } catch {
+          // fallback message below
         }
-        showTestMessage(`Failed in ${ms}ms: ${errMsg.slice(0, 180)}`, false);
+        showTestMessage(`Failed in ${ms}ms: ${raw.slice(0, 140)}`, false);
         return;
       }
       showTestMessage(`Connected successfully in ${ms}ms!`, true);
@@ -1191,6 +1653,8 @@
     els.baseUrlInput.value = DEFAULT_SETTINGS.baseUrl;
     els.modelInput.value = DEFAULT_SETTINGS.model;
     els.systemPromptInput.value = "";
+    els.maxTokensInput.value = "";
+    els.historyLimitInput.value = "0";
     els.temperatureInput.value = "0.7";
     els.tempValueLabel.textContent = "0.7";
     els.streamToggle.checked = true;
@@ -1204,6 +1668,10 @@
     settings = { ...DEFAULT_SETTINGS };
     chats = [];
     activeChatId = "";
+    searchQuery = "";
+    els.chatSearchInput.value = "";
+    editingMessageIndex = -1;
+    ensureActiveChat();
     renderAll();
     openSettings();
     showTestMessage("All local keys and chats wiped.", true);
