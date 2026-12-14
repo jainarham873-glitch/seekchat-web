@@ -4,11 +4,14 @@ export const config = {
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Access-Control-Allow-Headers": "Authorization, Content-Type",
+  "Access-Control-Expose-Headers":
+    "x-quota-limit, x-quota-used, x-quota-remaining, x-quota-reset",
 };
 
-const UPSTREAM_URL = "https://100milionseek.top/v1/chat/completions";
+const UPSTREAM_BASE = "https://100milionseek.top/v1";
+const UPSTREAM_URL = UPSTREAM_BASE + "/chat/completions";
 const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
 
 function sleep(ms) {
@@ -58,6 +61,35 @@ async function fetchWithRetry(headers, bodyText, maxAttempts = 3) {
 export default async function handler(request) {
   if (request.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+
+  if (request.method === "GET") {
+    try {
+      const headers = new Headers();
+      const auth = request.headers.get("Authorization");
+      if (auth) headers.set("Authorization", auth);
+      const upstreamResp = await fetch(UPSTREAM_BASE + "/models", {
+        method: "GET",
+        headers,
+      });
+      const respHeaders = new Headers(CORS_HEADERS);
+      const upstreamCT = upstreamResp.headers.get("Content-Type");
+      if (upstreamCT) respHeaders.set("Content-Type", upstreamCT);
+      ["x-quota-limit", "x-quota-used", "x-quota-remaining", "x-quota-reset"].forEach((h) => {
+        const v = upstreamResp.headers.get(h);
+        if (v) respHeaders.set(h, v);
+      });
+      respHeaders.set("Cache-Control", "no-store");
+      return new Response(upstreamResp.body, {
+        status: upstreamResp.status,
+        headers: respHeaders,
+      });
+    } catch (err) {
+      return new Response(
+        JSON.stringify({ error: { message: err?.message || "Failed to fetch models." } }),
+        { status: 502, headers: { ...CORS_HEADERS, "Content-Type": "application/json" } }
+      );
+    }
   }
 
   if (request.method !== "POST") {
@@ -176,4 +208,4 @@ export default async function handler(request) {
       "Cache-Control": "no-store",
     },
   });
-}
+          }
